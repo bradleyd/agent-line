@@ -42,12 +42,36 @@ fn find_files_recursive(
         if path.is_dir() {
             find_files_recursive(&path.display().to_string(), pattern, results)?;
         } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
-            && name.ends_with(pattern.trim_start_matches('*'))
+            && wildcard_match(pattern, name)
         {
             results.push(path.display().to_string());
         }
     }
     Ok(())
+}
+
+fn match_chars(pattern: &[char], name: &[char]) -> bool {
+    match pattern {
+        [] => name.is_empty(),
+        ['?', rest @ ..] => !name.is_empty() && match_chars(rest, &name[1..]),
+        ['*', rest @ ..] => {
+            for i in 0..=name.len() {
+                if match_chars(rest, &name[i..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        [c, rest @ ..] => name.first() == Some(c) && match_chars(rest, &name[1..]),
+    }
+}
+
+/// Match a file name against a pattern where `*` is any run of
+/// characters and `?` is exactly one character.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let pattern = pattern.chars().collect::<Vec<char>>();
+    let name = name.chars().collect::<Vec<char>>();
+    match_chars(&pattern, &name)
 }
 
 /// Append content to a file, creating it if it doesn't exist.
@@ -144,5 +168,48 @@ mod tests {
         create_dir(path).unwrap();
         assert!(std::path::Path::new(path).is_dir());
         std::fs::remove_dir_all("/tmp/agent_line_test_dir_nested").unwrap();
+    }
+
+    #[test]
+    fn wildcard_exact_name_matches() {
+        assert!(wildcard_match("main.rs", "main.rs"));
+        assert!(!wildcard_match("main.rs", "main.rss"));
+    }
+
+    #[test]
+    fn wildcard_star_matches_any_prefix() {
+        assert!(wildcard_match("*.rs", "main.rs"));
+        assert!(!wildcard_match("*.rs", "main.txt"));
+    }
+    #[test]
+    fn wildcard_question_mark_matches_one_char() {
+        assert!(wildcard_match("?.rs", "a.rs"));
+        assert!(!wildcard_match("?.rs", "xy.rs"));
+        assert!(!wildcard_match("?.rs", "ab.rs"));
+    }
+
+    #[test]
+    fn wildcard_multiple_stars() {
+        assert!(wildcard_match("*.test.*", "foo.test.bar"));
+        assert!(wildcard_match("*.test.*", "foo.test.bar.rs"));
+        assert!(!wildcard_match("*.test.*", "foo.test"));
+    }
+
+    #[test]
+    fn find_files_matches_pattern_recursively() {
+        let dir = "/tmp/agent_line_test_find_files";
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(format!("{dir}/nested")).unwrap();
+        write_file(&format!("{dir}/a.rs"), "x").unwrap();
+        write_file(&format!("{dir}/b.txt"), "x").unwrap();
+        write_file(&format!("{dir}/nested/c.rs"), "x").unwrap();
+
+        let mut found = find_files(dir, "*.rs").unwrap();
+        found.sort();
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().any(|p| p.ends_with("a.rs")));
+        assert!(found.iter().any(|p| p.ends_with("c.rs")));
+
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
