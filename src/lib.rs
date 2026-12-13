@@ -161,6 +161,8 @@ mod workflow;
 
 pub use agent::{Agent, Outcome, RetryHint, StepError, StepResult};
 pub use ctx::Ctx;
-pub use llm::{LlmConfig, LlmConfigBuilder, LlmConfigError, LlmRequestBuilder, Provider};
+pub use llm::{
+    DEFAULT_LLM_TIMEOUT, LlmConfig, LlmConfigBuilder, LlmConfigError, LlmRequestBuilder, Provider,
+};
 pub use runner::{ErrorEvent, Runner, StepEvent};
 pub use workflow::{Workflow, WorkflowBuilder, WorkflowError};

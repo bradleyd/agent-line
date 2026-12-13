@@ -136,6 +136,7 @@ let wf = Workflow::builder("summarize")
 | `AGENT_LINE_MODEL` | `llama3.1:8b` | Model name |
 | `AGENT_LINE_NUM_CTX` | `4096` | Ollama context window size (`options.num_ctx`) |
 | `AGENT_LINE_MAX_TOKENS` | value of `AGENT_LINE_NUM_CTX` | OpenAI/Anthropic `max_tokens` cap on the response |
+| `AGENT_LINE_TIMEOUT` | `60` | Per-request timeout in seconds; `0` disables it (unbounded) |
 | `AGENT_LINE_API_KEY` | (none) | API key (required for remote providers) |
 | `AGENT_LINE_DEBUG` | (unset) | Set to any value to log the resolved config and LLM requests/responses to stderr |
 
@@ -326,6 +327,14 @@ Headers are passed as `(name, value)` pairs, e.g. `&[("Authorization", "Bearer t
 | `Transient(String)` | Network/rate limit failure | Retry might help |
 | `Failed(String)` | Agent explicitly failed | Handle or propagate |
 | `Other(String)` | Everything else | Inspect the message |
+
+LLM requests are classified by HTTP status: 429 and 5xx map to `Transient`, other 4xx map to `Invalid` (retrying a bad API key or bad request will never help). Every LLM error message names the provider and model and includes the provider's own error message, so a failure looks like:
+
+```
+invalid: llm request to openai (model=gpt-4) failed with http 401: Invalid API key
+```
+
+A request that exceeds its timeout (default 60s, configurable via `AGENT_LINE_TIMEOUT` or `LlmConfigBuilder::timeout`) fails with a `Transient` error instead of hanging the workflow thread indefinitely. Set the timeout to `None` / `0` to restore unbounded requests.
 
 `From` impls exist for `ureq::Error` (maps to `Transient`) and `std::io::Error` (maps to `Other`), so you can use `?` in tool calls.
 

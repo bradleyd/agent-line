@@ -1,5 +1,30 @@
 use crate::agent::StepError;
-use std::{env, fmt, sync::Arc};
+use std::{env, fmt, sync::Arc, time::Duration};
+use ureq::Agent;
+
+/// Cap on how much of a non-JSON error body is quoted in an error message.
+/// Providers keep their error payloads small; anything bigger is almost
+/// certainly not useful to the caller.
+const MAX_ERROR_BODY_CHARS: usize = 400;
+
+/// Default budget for a single LLM request. Covers connect, send, and
+/// receive. A request that exceeds it fails with a `Transient` timeout error
+/// instead of hanging the workflow thread indefinitely. Override with
+/// [`LlmConfigBuilder::timeout`] or `AGENT_LINE_TIMEOUT`.
+pub const DEFAULT_LLM_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Build the ureq agent used for LLM requests. Unlike the default agent, it
+/// does not turn 4xx/5xx responses into errors, so [`LlmRequestBuilder::send`]
+/// can read the provider's error body and explain the failure instead of
+/// surfacing a bare status code. A `None` timeout leaves the request
+/// unbounded (the pre-timeout behavior).
+fn llm_http_agent(timeout: Option<Duration>) -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(timeout)
+        .build()
+        .into()
+}
 
 /// Reusable LLM configuration. Each agent that needs an LLM holds its own
 /// `LlmConfig` and calls [`LlmConfig::request`] to start a chat request.
@@ -16,6 +41,8 @@ pub struct LlmConfig {
     max_tokens: u32,
     api_key: Option<String>,
     provider: Provider,
+    /// Per-request timeout, or `None` for an unbounded request.
+    timeout: Option<Duration>,
 }
 
 impl fmt::Debug for LlmConfig {
@@ -26,6 +53,7 @@ impl fmt::Debug for LlmConfig {
             .field("model", &self.model)
             .field("num_ctx", &self.num_ctx)
             .field("max_tokens", &self.max_tokens)
+            .field("timeout", &self.timeout)
             .field(
                 "api_key",
                 &if self.api_key.is_some() {
@@ -70,6 +98,8 @@ pub struct LlmConfigBuilder {
     api_key: Option<String>,
     num_ctx: Option<u32>,
     max_tokens: Option<u32>,
+    /// `None` = not set (use default); `Some(Some(d))` = bound; `Some(None)` = unbounded.
+    timeout: Option<Option<Duration>>,
 }
 
 /// Builder for LLM chat requests. Obtained via [`LlmConfig::request`].
@@ -102,6 +132,14 @@ impl Provider {
         }
     }
 
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Provider::Ollama => "ollama",
+            Provider::OpenAi => "openai",
+            Provider::Anthropic => "anthropic",
+        }
+    }
+
     pub(crate) fn endpoint(&self, base_url: &str) -> String {
         let base = base_url.trim_end_matches('/');
         match self {
@@ -111,16 +149,58 @@ impl Provider {
         }
     }
 
-    pub(crate) fn parse_response(&self, json: &serde_json::Value) -> Result<String, StepError> {
+    /// Pull the provider's own error description out of a non-2xx response
+    /// body. Each provider embeds a human-readable message in its error
+    /// payload; when that is missing, the raw body is quoted (truncated) so
+    /// the caller still sees what the provider said.
+    pub(crate) fn parse_error_body(&self, body: &str) -> String {
+        let trimmed = body.trim();
+        if trimmed.is_empty() {
+            return String::from("(no error body)");
+        }
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let message = match self {
+                Provider::Ollama => json["error"].as_str(),
+                Provider::OpenAi => json["error"]["message"].as_str(),
+                Provider::Anthropic => json["error"]["message"].as_str(),
+            };
+            if let Some(msg) = message {
+                return msg.to_string();
+            }
+        }
+        truncate_chars(trimmed, MAX_ERROR_BODY_CHARS)
+    }
+
+    pub(crate) fn parse_response(
+        &self,
+        json: &serde_json::Value,
+        config: &LlmConfig,
+    ) -> Result<String, StepError> {
         let content = match self {
             Provider::Ollama => json["message"]["content"].as_str(),
             Provider::OpenAi => json["choices"][0]["message"]["content"].as_str(),
             Provider::Anthropic => json["content"][0]["text"].as_str(),
         };
-        content
-            .map(|s| s.to_string())
-            .ok_or_else(|| StepError::other("llm response missing message content"))
+        content.map(|s| s.to_string()).ok_or_else(|| {
+            StepError::other(format!(
+                "llm response from {provider} (model={model}) has no message content; body: {body}",
+                provider = self.name(),
+                model = config.model,
+                body = truncate_chars(&json.to_string(), MAX_ERROR_BODY_CHARS)
+            ))
+        })
     }
+}
+
+/// Truncate `s` to at most `max` characters, appending an ellipsis when
+/// truncated. Cuts on char boundaries so multi-byte input is safe.
+fn truncate_chars(s: &str, max: usize) -> String {
+    let mut chars = s.chars();
+    let mut out: String = chars.by_ref().take(max).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
 }
 
 impl LlmConfig {
@@ -133,9 +213,10 @@ impl LlmConfig {
     ///
     /// Reads `AGENT_LINE_PROVIDER`, `AGENT_LINE_LLM_URL`, `AGENT_LINE_MODEL`,
     /// `AGENT_LINE_API_KEY`, `AGENT_LINE_NUM_CTX` (Ollama context window),
-    /// and `AGENT_LINE_MAX_TOKENS` (OpenAI/Anthropic response cap; falls back
-    /// to `AGENT_LINE_NUM_CTX` if unset). Defaults to a local Ollama
-    /// configuration when nothing is set.
+    /// `AGENT_LINE_MAX_TOKENS` (OpenAI/Anthropic response cap; falls back
+    /// to `AGENT_LINE_NUM_CTX` if unset), and `AGENT_LINE_TIMEOUT`
+    /// (per-request timeout in seconds; `0` disables the timeout, default
+    /// 60). Defaults to a local Ollama configuration when nothing is set.
     ///
     /// If `AGENT_LINE_DEBUG` is set, the resolved config is logged to stderr
     /// once.
@@ -148,6 +229,7 @@ impl LlmConfig {
             Ok(v) => v.parse::<u32>().unwrap_or(num_ctx),
             Err(_) => num_ctx,
         };
+        let timeout = parse_timeout_env(&env::var("AGENT_LINE_TIMEOUT").unwrap_or_default());
 
         let config = Self {
             provider: Provider::from_str(
@@ -159,9 +241,15 @@ impl LlmConfig {
             api_key: env::var("AGENT_LINE_API_KEY").ok(),
             num_ctx,
             max_tokens,
+            timeout,
         };
         config.debug_log();
         config
+    }
+
+    /// The per-request timeout, or `None` for an unbounded request.
+    pub fn timeout(&self) -> Option<Duration> {
+        self.timeout
     }
 
     /// Return a copy of this config with a different model name. All other
@@ -192,12 +280,17 @@ impl LlmConfig {
                  [debug] base_url: {}\n\
                  [debug] num_ctx: {}\n\
                  [debug] max_tokens: {}\n\
+                 [debug] timeout: {}\n\
                  [debug] api_key: {}",
                 self.provider,
                 self.model,
                 self.base_url,
                 self.num_ctx,
                 self.max_tokens,
+                match self.timeout {
+                    Some(t) => format!("{}s", t.as_secs_f64()),
+                    None => String::from("none"),
+                },
                 if self.api_key.is_some() {
                     "set"
                 } else {
@@ -205,6 +298,32 @@ impl LlmConfig {
                 },
             );
         }
+    }
+}
+
+/// Parse the `AGENT_LINE_TIMEOUT` value (seconds) into an `Option<Duration>`.
+///
+/// An unset or empty value keeps the default timeout. `0` disables the
+/// timeout (unbounded). A non-empty value that does not parse as a number of
+/// seconds is a user typo: rather than silently overriding what they set (or
+/// silently disabling the timeout), we warn to stderr and fall back to the
+/// safe default.
+fn parse_timeout_env(raw: &str) -> Option<Duration> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "" => Some(DEFAULT_LLM_TIMEOUT),
+        "0" => None,
+        _ => match trimmed.parse::<u64>() {
+            Ok(secs) => Some(Duration::from_secs(secs)),
+            Err(_) => {
+                eprintln!(
+                    "warning: AGENT_LINE_TIMEOUT={raw:?} is not a valid number of seconds; \
+                     using the default timeout of {}s. Set AGENT_LINE_TIMEOUT=0 to disable the timeout.",
+                    DEFAULT_LLM_TIMEOUT.as_secs()
+                );
+                Some(DEFAULT_LLM_TIMEOUT)
+            }
+        },
     }
 }
 
@@ -249,6 +368,16 @@ impl LlmConfigBuilder {
         self
     }
 
+    /// Set the per-request timeout. `Some(d)` bounds the whole request
+    /// (connect, send, and receive); a request that exceeds it fails with a
+    /// `Transient` timeout error. `None` leaves the request unbounded, which
+    /// can hang the workflow thread forever if the server stalls. Defaults
+    /// to [`DEFAULT_LLM_TIMEOUT`] (60s).
+    pub fn timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
     /// Build the [`LlmConfig`].
     pub fn build(self) -> Result<LlmConfig, LlmConfigError> {
         Ok(LlmConfig {
@@ -258,6 +387,7 @@ impl LlmConfigBuilder {
             api_key: self.api_key,
             num_ctx: self.num_ctx.unwrap_or(4096),
             max_tokens: self.max_tokens.unwrap_or(4096),
+            timeout: self.timeout.unwrap_or(Some(DEFAULT_LLM_TIMEOUT)),
         })
     }
 }
@@ -323,7 +453,8 @@ impl LlmRequestBuilder {
         };
 
         let url = self.config.provider.endpoint(&self.config.base_url);
-        let mut request = ureq::post(&url);
+        let provider = self.config.provider.name();
+        let mut request = llm_http_agent(self.config.timeout).post(&url);
 
         match &self.config.provider {
             Provider::Anthropic => {
@@ -348,20 +479,67 @@ impl LlmRequestBuilder {
             );
         }
 
-        let mut response = request
-            .send_json(&body)
-            .map_err(|e| StepError::transient(format!("llm request failed: {e}")))?;
+        let mut response = match request.send_json(&body) {
+            Ok(response) => response,
+            Err(e) => {
+                return Err(StepError::transient(format!(
+                    "llm request to {provider} (model={model}) failed: {reason}",
+                    model = self.config.model,
+                    reason = describe_transport_error(&e)
+                )));
+            }
+        };
 
-        let json: serde_json::Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|e| StepError::transient(format!("llm response parse failed: {e}")))?;
-
-        if std::env::var("AGENT_LINE_DEBUG").is_ok() {
-            eprintln!("[debug] LLM response: {}", &json);
+        // With http_status_as_error(false), error statuses arrive here as
+        // normal responses. Read the provider's error body and classify the
+        // failure by status code so callers can tell "retry might help" from
+        // "fix the config".
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let detail = self.config.provider.parse_error_body(&body);
+            let message = format!(
+                "llm request to {provider} (model={model}) failed with http {status}: {detail}",
+                model = self.config.model
+            );
+            return Err(if status.as_u16() == 429 || status.is_server_error() {
+                StepError::Transient(message)
+            } else {
+                StepError::Invalid(message)
+            });
         }
 
-        self.config.provider.parse_response(&json)
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        let json: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(json) => json,
+            Err(e) => {
+                return Err(StepError::other(format!(
+                    "llm response from {provider} (model={model}) is not valid json ({e}); body: {snippet}",
+                    model = self.config.model,
+                    snippet = truncate_chars(&body, MAX_ERROR_BODY_CHARS)
+                )));
+            }
+        };
+
+        if std::env::var("AGENT_LINE_DEBUG").is_ok() {
+            eprintln!("[debug] LLM response: {}", json);
+        }
+
+        self.config.provider.parse_response(&json, &self.config)
+    }
+}
+
+/// Describe a transport-level failure (connection, DNS, TLS, timeout) in
+/// terms a caller can act on.
+fn describe_transport_error(e: &ureq::Error) -> String {
+    match e {
+        ureq::Error::Timeout(t) => format!("timed out after {t:?}"),
+        ureq::Error::HostNotFound => format!("could not resolve host: {e}"),
+        ureq::Error::BadUri(msg) => format!("bad url: {msg}"),
+        ureq::Error::ConnectionFailed => format!("connection failed: {e}"),
+        ureq::Error::Io(io_err) => format!("io error: {io_err}"),
+        ureq::Error::Tls(msg) => format!("tls error: {msg}"),
+        _ => e.to_string(),
     }
 }
 
@@ -434,13 +612,24 @@ mod tests {
 
     // --- Provider::parse_response ---
 
+    fn test_config() -> LlmConfig {
+        LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url("http://localhost:11434")
+            .model("test-model")
+            .build()
+            .unwrap()
+    }
+
     #[test]
     fn test_ollama_parse_response() {
         let json = serde_json::json!({
             "message": { "content": "Hello from Ollama" }
         });
         assert_eq!(
-            Provider::Ollama.parse_response(&json).unwrap(),
+            Provider::Ollama
+                .parse_response(&json, &test_config())
+                .unwrap(),
             "Hello from Ollama"
         );
     }
@@ -451,7 +640,9 @@ mod tests {
             "choices": [{ "message": { "content": "Hello from OpenRouter" } }]
         });
         assert_eq!(
-            Provider::OpenAi.parse_response(&json).unwrap(),
+            Provider::OpenAi
+                .parse_response(&json, &test_config())
+                .unwrap(),
             "Hello from OpenRouter"
         );
     }
@@ -462,7 +653,9 @@ mod tests {
             "content": [{ "text": "Hello from Claude" }]
         });
         assert_eq!(
-            Provider::Anthropic.parse_response(&json).unwrap(),
+            Provider::Anthropic
+                .parse_response(&json, &test_config())
+                .unwrap(),
             "Hello from Claude"
         );
     }
@@ -470,9 +663,364 @@ mod tests {
     #[test]
     fn test_parse_response_missing_content_is_error() {
         let json = serde_json::json!({"unexpected": "shape"});
-        assert!(Provider::Ollama.parse_response(&json).is_err());
-        assert!(Provider::OpenAi.parse_response(&json).is_err());
-        assert!(Provider::Anthropic.parse_response(&json).is_err());
+        assert!(
+            Provider::Ollama
+                .parse_response(&json, &test_config())
+                .is_err()
+        );
+        assert!(
+            Provider::OpenAi
+                .parse_response(&json, &test_config())
+                .is_err()
+        );
+        assert!(
+            Provider::Anthropic
+                .parse_response(&json, &test_config())
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn test_parse_response_missing_content_names_provider_and_model() {
+        let config = LlmConfig::builder()
+            .provider(Provider::OpenAi)
+            .base_url("https://openrouter.ai")
+            .model("gpt-4")
+            .build()
+            .unwrap();
+        let json = serde_json::json!({"unexpected": "shape"});
+        let err = Provider::OpenAi.parse_response(&json, &config).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("openai"), "expected provider name in: {msg}");
+        assert!(msg.contains("model=gpt-4"), "expected model name in: {msg}");
+    }
+
+    // --- Provider::parse_error_body ---
+
+    #[test]
+    fn parse_error_body_ollama_error_string() {
+        let body = r#"{"error": "model 'nope' not found"}"#;
+        assert_eq!(
+            Provider::Ollama.parse_error_body(body),
+            "model 'nope' not found"
+        );
+    }
+
+    #[test]
+    fn parse_error_body_openai_error_message() {
+        let body = r#"{"error": {"message": "Invalid API key", "type": "invalid_request_error"}}"#;
+        assert_eq!(Provider::OpenAi.parse_error_body(body), "Invalid API key");
+    }
+
+    #[test]
+    fn parse_error_body_anthropic_error_message() {
+        let body = r#"{"type": "error", "error": {"type": "invalid_request_error", "message": "authentication error"}}"#;
+        assert_eq!(
+            Provider::Anthropic.parse_error_body(body),
+            "authentication error"
+        );
+    }
+
+    #[test]
+    fn parse_error_body_non_json_is_quoted() {
+        let body = "<html>401 Unauthorized</html>";
+        assert_eq!(Provider::OpenAi.parse_error_body(body), body);
+    }
+
+    #[test]
+    fn parse_error_body_empty() {
+        assert_eq!(Provider::Ollama.parse_error_body(""), "(no error body)");
+    }
+
+    #[test]
+    fn parse_error_body_json_without_message_quotes_raw() {
+        let body = r#"{"unexpected": "shape"}"#;
+        assert_eq!(Provider::Ollama.parse_error_body(body), body);
+    }
+
+    // --- truncate_chars ---
+
+    #[test]
+    fn truncate_chars_short_string_unchanged() {
+        assert_eq!(truncate_chars("abc", 5), "abc");
+    }
+
+    #[test]
+    fn truncate_chars_exact_length_unchanged() {
+        assert_eq!(truncate_chars("abcde", 5), "abcde");
+    }
+
+    #[test]
+    fn truncate_chars_appends_ellipsis() {
+        assert_eq!(truncate_chars("abcdefgh", 5), "abcde…");
+    }
+
+    #[test]
+    fn truncate_chars_respects_char_boundaries() {
+        // '€' is multi-byte; truncating mid-character must not panic or mangle.
+        assert_eq!(truncate_chars("€€€€€€", 3), "€€€…");
+    }
+
+    // --- LlmRequestBuilder::send ---
+
+    /// Spawn a one-shot HTTP server that replies with the given status code
+    /// and body. Modeled on the echo server in `tools/http.rs`.
+    fn spawn_status_server(status: u16, body: &str) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+
+        let body = body.to_string();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // Read the request headers, tracking the body length.
+            let mut content_length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let mut rest = vec![0u8; content_length];
+            reader.read_exact(&mut rest).unwrap();
+
+            let response = format!(
+                "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+
+        (url, handle)
+    }
+
+    fn llm_config_for(provider: Provider) -> LlmConfig {
+        LlmConfig::builder()
+            .provider(provider)
+            .base_url("http://127.0.0.1:1")
+            .model("test-model")
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn send_401_returns_invalid_with_provider_detail() {
+        let body = r#"{"error": {"message": "Invalid API key", "type": "invalid_request_error"}}"#;
+        let (url, handle) = spawn_status_server(401, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::OpenAi)
+            .base_url(&url)
+            .model("gpt-4")
+            .api_key("bad-key")
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Invalid(_)),
+            "401 should be Invalid, got: {msg}"
+        );
+        assert!(msg.contains("openai"), "expected provider name in: {msg}");
+        assert!(msg.contains("model=gpt-4"), "expected model in: {msg}");
+        assert!(msg.contains("401"), "expected status code in: {msg}");
+        assert!(
+            msg.contains("Invalid API key"),
+            "expected provider detail in: {msg}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_404_ollama_returns_invalid_with_error_string() {
+        let body = r#"{"error": "model 'nope' not found"}"#;
+        let (url, handle) = spawn_status_server(404, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url(&url)
+            .model("nope")
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Invalid(_)),
+            "404 should be Invalid, got: {msg}"
+        );
+        assert!(msg.contains("ollama"), "expected provider name in: {msg}");
+        assert!(msg.contains("model=nope"), "expected model in: {msg}");
+        assert!(msg.contains("404"), "expected status code in: {msg}");
+        assert!(
+            msg.contains("model 'nope' not found"),
+            "expected ollama error string in: {msg}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_429_returns_transient() {
+        let body = r#"{"error": {"message": "rate limited"}}"#;
+        let (url, handle) = spawn_status_server(429, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::OpenAi)
+            .base_url(&url)
+            .model("gpt-4")
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Transient(_)),
+            "429 should be Transient, got: {msg}"
+        );
+        assert!(msg.contains("429"), "expected status code in: {msg}");
+        assert!(
+            msg.contains("rate limited"),
+            "expected provider detail in: {msg}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_500_returns_transient() {
+        let body = r#"{"error": {"message": "internal error"}}"#;
+        let (url, handle) = spawn_status_server(500, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::Anthropic)
+            .base_url(&url)
+            .model("claude-sonnet-4")
+            .api_key("key")
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Transient(_)),
+            "500 should be Transient, got: {msg}"
+        );
+        assert!(
+            msg.contains("anthropic"),
+            "expected provider name in: {msg}"
+        );
+        assert!(msg.contains("500"), "expected status code in: {msg}");
+        assert!(
+            msg.contains("internal error"),
+            "expected provider detail in: {msg}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_200_non_json_body_returns_other_with_snippet() {
+        let body = "<html>gateway error</html>";
+        let (url, handle) = spawn_status_server(200, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::OpenAi)
+            .base_url(&url)
+            .model("gpt-4")
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Other(_)),
+            "non-JSON 200 body should be Other, got: {msg}"
+        );
+        assert!(
+            msg.contains("not valid json"),
+            "expected parse failure in: {msg}"
+        );
+        assert!(
+            msg.contains("<html>gateway error</html>"),
+            "expected raw body snippet in: {msg}"
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_200_valid_json_returns_content() {
+        let body = r#"{"message": {"content": "hello back"}}"#;
+        let (url, handle) = spawn_status_server(200, body);
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url(&url)
+            .model("llama3")
+            .build()
+            .unwrap();
+
+        let text = config.request().user("hi").send().unwrap();
+        assert_eq!(text, "hello back");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn send_connection_refused_returns_transient_with_reason() {
+        let config = llm_config_for(Provider::Ollama);
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Transient(_)),
+            "connection failure should be Transient, got: {msg}"
+        );
+        assert!(msg.contains("ollama"), "expected provider name in: {msg}");
+        assert!(msg.contains("model=test-model"), "expected model in: {msg}");
+    }
+
+    #[test]
+    fn send_stalled_server_times_out_as_transient() {
+        // A server that accepts the connection but never replies. With a
+        // short timeout the request must fail with a Transient timeout error
+        // instead of hanging the workflow thread forever.
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}");
+
+        // Accept the connection in a background thread and hold it open
+        // without sending any response.
+        let hold = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            // Keep the stream alive long enough for the client's timeout to
+            // fire, then drop it. Short so the test suite stays fast.
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            drop(stream);
+        });
+
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url(&url)
+            .model("test-model")
+            .timeout(Some(Duration::from_millis(200)))
+            .build()
+            .unwrap();
+
+        let err = config.request().user("hi").send().unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            matches!(err, StepError::Transient(_)),
+            "timeout should be Transient, got: {msg}"
+        );
+        assert!(
+            msg.contains("timed out"),
+            "expected a timeout reason in: {msg}"
+        );
+        assert!(msg.contains("ollama"), "expected provider name in: {msg}");
+
+        hold.join().unwrap();
     }
 
     // --- LlmConfig builder ---
@@ -520,6 +1068,72 @@ mod tests {
             .unwrap();
 
         assert!(config.api_key.is_none());
+    }
+
+    // --- timeout ---
+
+    #[test]
+    fn llm_config_builder_defaults_timeout_to_60s() {
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url("http://localhost:11434")
+            .model("llama3")
+            .build()
+            .unwrap();
+
+        assert_eq!(config.timeout(), Some(DEFAULT_LLM_TIMEOUT));
+        assert_eq!(config.timeout(), Some(Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn llm_config_builder_sets_custom_timeout() {
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url("http://localhost:11434")
+            .model("llama3")
+            .timeout(Some(Duration::from_secs(120)))
+            .build()
+            .unwrap();
+
+        assert_eq!(config.timeout(), Some(Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn llm_config_builder_can_disable_timeout() {
+        let config = LlmConfig::builder()
+            .provider(Provider::Ollama)
+            .base_url("http://localhost:11434")
+            .model("llama3")
+            .timeout(None)
+            .build()
+            .unwrap();
+
+        assert_eq!(config.timeout(), None);
+    }
+
+    // --- parse_timeout_env ---
+
+    #[test]
+    fn parse_timeout_env_empty_is_default() {
+        assert_eq!(parse_timeout_env(""), Some(DEFAULT_LLM_TIMEOUT));
+    }
+
+    #[test]
+    fn parse_timeout_env_zero_is_none() {
+        assert_eq!(parse_timeout_env("0"), None);
+        assert_eq!(parse_timeout_env("  0  "), None);
+    }
+
+    #[test]
+    fn parse_timeout_env_number_of_seconds() {
+        assert_eq!(parse_timeout_env("120"), Some(Duration::from_secs(120)));
+        assert_eq!(parse_timeout_env("  30  "), Some(Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn parse_timeout_env_unparseable_is_default() {
+        assert_eq!(parse_timeout_env("abc"), Some(DEFAULT_LLM_TIMEOUT));
+        assert_eq!(parse_timeout_env("-5"), Some(DEFAULT_LLM_TIMEOUT));
     }
 
     #[test]

@@ -56,9 +56,12 @@ impl RetryHint {
 /// can do about them.
 #[derive(Debug)]
 pub enum StepError {
-    /// Bad input or agent logic error. Don't retry, fix the code.
+    /// Bad input or agent logic error. Don't retry, fix the code. LLM requests
+    /// that fail with a non-retryable HTTP status (400, 401, 403, 404, …) are
+    /// reported here, with the provider's error message in the details.
     Invalid(String),
-    /// Transient failure (network, rate limit). Retrying might help.
+    /// Transient failure (network, rate limit). Retrying might help. LLM
+    /// requests that fail with 429 or a 5xx status are reported here.
     Transient(String),
     /// Agent decided to fail explicitly via Outcome::Fail.
     Failed(String),

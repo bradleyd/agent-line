@@ -135,7 +135,7 @@ impl<S: Clone + 'static> Runner<S> {
 
                     match outcome {
                         Outcome::Done => return Ok(state),
-                        Outcome::Fail(msg) => return Err(StepError::other(msg)),
+                        Outcome::Fail(msg) => return Err(StepError::Failed(msg)),
                         Outcome::Next(step) => {
                             current = step;
                             retries = 0;
@@ -495,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn fail_outcome_returns_step_error() {
+    fn fail_outcome_returns_failed_variant() {
         let wf = Workflow::builder("test")
             .register(FailOutcomeAgent)
             .build()
@@ -504,7 +504,9 @@ mod tests {
         let mut runner = Runner::new(wf);
         let mut ctx = Ctx::new();
         let err = runner.run(S(0), &mut ctx).err().unwrap();
-        assert_eq!(err.to_string(), "reason");
+        let is_failed = matches!(err, StepError::Failed(ref msg) if msg == "reason");
+        assert!(is_failed, "expected Failed variant, got: {err}");
+        assert_eq!(err.to_string(), "failed: reason");
     }
 
     // --- Continue without default_next ---
