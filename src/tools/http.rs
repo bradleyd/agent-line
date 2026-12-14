@@ -83,9 +83,9 @@ pub fn http_post_json_with_headers(
 }
 
 /// Build the ureq agent used for these HTTP helpers. Unlike the default agent,
-/// it does not turn 4xx/5xx responses into errors, so [`send_request`] can read
-/// the response body and explain the failure instead of surfacing a bare
-/// status code.
+/// it does not turn 4xx/5xx responses into errors, so [`send`] can read the
+/// response body and explain the failure instead of surfacing a bare status
+/// code.
 fn build_agent() -> Agent {
     Agent::config_builder()
         .http_status_as_error(false)
