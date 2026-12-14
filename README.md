@@ -336,7 +336,15 @@ invalid: llm request to openai (model=gpt-4) failed with http 401: Invalid API k
 
 A request that exceeds its timeout (default 60s, configurable via `AGENT_LINE_TIMEOUT` or `LlmConfigBuilder::timeout`) fails with a `Transient` error instead of hanging the workflow thread indefinitely. Set the timeout to `None` / `0` to restore unbounded requests.
 
-`From` impls exist for `ureq::Error` (maps to `Transient`) and `std::io::Error` (maps to `Other`), so you can use `?` in tool calls.
+The `tools::http` helpers (`http_get`, `http_post`, `http_post_json`, and their `_with_headers` variants) classify the same way: a 2xx response returns the body, 429 and 5xx map to `Transient`, and other non-2xx responses (3xx/4xx) map to `Invalid`. Every message names the method, URL, and status and includes the response body, so a failure looks like:
+
+```
+invalid: GET https://api.example.com/data failed with http 401: {"error": "invalid api key"}
+```
+
+Transport failures (connection, DNS, TLS, timeout) map to `Transient` with a human-readable reason.
+
+`From` impls exist for `ureq::Error` (maps to `Transient`) and `std::io::Error` (maps to `Other`), so you can use `?` in tool calls that return raw `ureq::Error` / `io::Error`. The `tools::http` helpers classify their own statuses as above rather than going through the `ureq::Error` impl.
 
 ## Runner Configuration
 
